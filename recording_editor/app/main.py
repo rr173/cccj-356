@@ -15,6 +15,13 @@ from pydantic import BaseModel, Field
 from . import reviews as reviews_mod
 from .engine import Engine
 from .intervals import covers_full_range
+from .settlement import OwnershipSpan, Share, UNCLAIMED_ID
+from .settlement_store import (
+    InsufficientFunds,
+    SettlementConflict,
+    SettlementNotFound,
+    SettlementStore,
+)
 from .store import EditConflict, StaleRequest, Store
 
 
@@ -43,6 +50,48 @@ class ReviewRequest(BaseModel):
     review_version: int = Field(ge=0, description="复核员实听时的稿件版本")
     range_start: int = Field(ge=0)
     range_end: int = Field(gt=0)
+
+
+# ------------------------- 收益结算请求模型 ------------------------- #
+class ShareModel(BaseModel):
+    holder_id: str = Field(min_length=1, description="权利人编号")
+    basis_points: int = Field(
+        ge=1, le=10000, description="该权利人在此区间内的份额（整数基点）"
+    )
+
+
+class OwnershipSpanModel(BaseModel):
+    source_id: str = Field(min_length=1, description="音源编号")
+    start: int = Field(ge=0, description="源采样区间起点（含）")
+    end: int = Field(gt=0, description="源采样区间终点（不含）")
+    shares: List[ShareModel] = Field(
+        min_length=1, description="该区间的权利人及基点，合计须为 10000"
+    )
+
+
+class OwnershipRequest(BaseModel):
+    request_id: str = Field(min_length=1, description="权属登记/更正请求唯一编号")
+    spans: List[OwnershipSpanModel] = Field(
+        min_length=1, description="一组互不重叠的半开采样区间；整组原子生效"
+    )
+
+
+class PaymentRequest(BaseModel):
+    transaction_no: str = Field(min_length=1, description="到账唯一流水号")
+    publication_id: int = Field(ge=1, description="已有的正式发布编号")
+    amount_cents: int = Field(gt=0, description="到账金额（正整数分）")
+
+
+class PayoutRequest(BaseModel):
+    payout_no: str = Field(min_length=1, description="打款单唯一单号")
+    holder_id: str = Field(min_length=1, description="收款权利人编号")
+    amount_cents: int = Field(gt=0, description="打款金额（正整数分）")
+
+
+class ReceiptRequest(BaseModel):
+    payout_no: str = Field(min_length=1)
+    receipt_no: str = Field(min_length=1, description="银行回执编号")
+    result: str = Field(min_length=1, description="success 或 failed")
 
 
 # ---------------------------------------------------------------------- #
@@ -124,6 +173,8 @@ def create_app(store: Store) -> FastAPI:
         description="只处理音源编号与采样区间，不接收音频文件；区间运算不逐采样展开。",
     )
     app.state.store = store
+    settlement = SettlementStore(store)
+    app.state.settlement = settlement
 
     @app.exception_handler(EditConflict)
     async def conflict_handler(_req, exc: EditConflict):
@@ -136,6 +187,21 @@ def create_app(store: Store) -> FastAPI:
     @app.exception_handler(ValueError)
     async def value_handler(_req, exc: ValueError):
         return JSONResponse(status_code=400, content={"error": str(exc)})
+
+    @app.exception_handler(SettlementConflict)
+    async def settlement_conflict_handler(_req, exc: SettlementConflict):
+        return JSONResponse(status_code=409, content={"error": str(exc)})
+
+    @app.exception_handler(SettlementNotFound)
+    async def settlement_not_found_handler(_req, exc: SettlementNotFound):
+        return JSONResponse(status_code=404, content={"error": str(exc)})
+
+    @app.exception_handler(InsufficientFunds)
+    async def insufficient_funds_handler(_req, exc: InsufficientFunds):
+        return JSONResponse(
+            status_code=409,
+            content={"error": str(exc), **exc.details},
+        )
 
     # ----------------------------- 合稿 ----------------------------- #
     @app.post("/api/edits/insert")
@@ -272,6 +338,78 @@ def create_app(store: Store) -> FastAPI:
         if pub is None:
             raise HTTPException(status_code=404, detail="发布记录不存在")
         return pub
+
+    # ----------------------------- 收益结算 ----------------------------- #
+    @app.post("/api/ownership")
+    def register_ownership(req: OwnershipRequest):
+        spans = [
+            OwnershipSpan(
+                item.source_id,
+                item.start,
+                item.end,
+                tuple(
+                    Share(sh.holder_id, sh.basis_points) for sh in item.shares
+                ),
+            )
+            for item in req.spans
+        ]
+        return settlement.correct_ownership(req.request_id, spans)
+
+    @app.get("/api/ownership")
+    def get_ownership():
+        return settlement.current_ownership()
+
+    @app.get("/api/ownership/revisions")
+    def list_ownership_revisions():
+        return settlement.list_ownership_revisions()
+
+    @app.get("/api/ownership/revisions/{revision_id}")
+    def get_ownership_revision(revision_id: int):
+        return settlement.ownership_projection(revision_id)
+
+    @app.post("/api/payments")
+    def register_payment(req: PaymentRequest):
+        return settlement.register_payment(
+            req.transaction_no, req.publication_id, req.amount_cents
+        )
+
+    @app.get("/api/payments")
+    def list_payments(publication_id: Optional[int] = None):
+        return settlement.list_payments(publication_id)
+
+    @app.get("/api/payments/{transaction_no}")
+    def get_payment(transaction_no: str):
+        return settlement.get_payment(transaction_no)
+
+    @app.get("/api/payments/{transaction_no}/ownership")
+    def get_payment_ownership(transaction_no: str):
+        return settlement.payment_snapshot_ownership(transaction_no)
+
+    @app.post("/api/payouts")
+    def create_payout(req: PayoutRequest):
+        return settlement.create_payout(
+            req.payout_no, req.holder_id, req.amount_cents
+        )
+
+    @app.get("/api/payouts")
+    def list_payouts(holder_id: Optional[str] = None, status: Optional[str] = None):
+        return settlement.list_payouts(holder_id, status)
+
+    @app.get("/api/payouts/{payout_no}")
+    def get_payout(payout_no: str):
+        return settlement.get_payout(payout_no)
+
+    @app.post("/api/receipts")
+    def receive_receipt(req: ReceiptRequest):
+        return settlement.receive_receipt(req.payout_no, req.receipt_no, req.result)
+
+    @app.get("/api/settlement")
+    def settlement_overview():
+        return settlement.overview()
+
+    @app.get("/api/balances")
+    def balances():
+        return settlement.balances()
 
     return app
 
