@@ -157,7 +157,85 @@ app/
 tests/test_settlement.py
 ```
 
-## 5. 运行与测试
+## 5. 跨版本续播
+
+节目上线后可能重剪或重录。运营用已有正式发布创建节目、指定首版（节目
+版号从 v1 起）；以后每次切到另一个正式发布都会生成新的节目版号。播放
+坐标就是该发布快照的稿件坐标 `[0, total_samples)`。
+
+### 5.1 规则
+
+| 需求 | 实现 |
+| --- | --- |
+| 用已有正式发布创建节目、指定首版 | `POST /api/programs` 绑 `publication_id`，生成版号 v1（`playback_store.create_program`） |
+| 每次切版生成新的节目版号 | `POST /api/programs/{id}/revisions` 写入 `program_revisions`，版号自增 |
+| 切版须带所见版号，过期时拒绝 | `switch_revision` 比对 `seen_revision` 与当前版，不等即 `409` |
+| 每组对应由两版各一等长半开区间组成，组内从头到尾对应 | `Correspondence` 逐位平移；`validate_correspondence` 强制两段等长 |
+| 同一版内各组不能重叠 | 分别校验旧版/新版各组区间不重叠 |
+| 允许调换组的顺序 | 组的排列不影响语义，落库时规范化为按起点排序 |
+| 改动内容按发布校验 | 旧/新版总长取自节目版号与目标发布快照，区间越界即拒绝 |
+| 只有标明对应的内容能继承，没对应的新版内容视为未听 | `map_ranges` / `map_through_revisions` 逐层裁掉无对应部分 |
+| 听众开听时拿到绑定当前版的会话 | `POST .../sessions` 记录 `base_revision`（`open_listening_session`） |
+| 离线后用原会话与上报编号补报 | `POST .../sessions/{sid}/reports` 存储上报区间 |
+| 上报按会话所见版本解释，沿历次切版映射 | `_chain` 取逐次对应关系；`map_through_revisions` 逐级映射 |
+| 只有沿历次切版都有对应的内容才算入当前版 | 任一层无对应即在映射中掉失 |
+| 不同会话的已听范围取并集 | `effective_listened` 把每个会话映射后取并集 |
+| 同会话同编号原样重送只生效一次，换内容拒绝 | `listening_reports` 唯一键 + payload 比对；换内容 `409` |
+| 查询返回当前版、已听区间、最早未听位置、完成标志 | `GET /api/programs/{id}/listeners/{listener_id}` |
+| 标记待重听须带所见版号，过期拒绝 | `mark_relisten` 比对 `seen_revision`，不等即 `409` |
+| 待重听立即清除已听；此前已开的会话补报也消不掉 | 每次开会话/标记分配单调 `seq`；`effective_listened` 只认 `seq >= 标记 seq` 的会话 |
+| 标记之后开启的会话可重新听完 | 同上；多个标记重叠时取最大标记序号 |
+| 切版后待重听影响与仍可补报范围按同一对应传到新版 | 标记与会话区间都经 `map_through_revisions` 映射 |
+| 同一次操作只影响指定听众 | 标记与会话都按 `listener_id` 归属，查询按听众过滤 |
+| 切版/开会话/上报/标记并发须有一致先后结果 | 共用 `RLock` + `BEGIN IMMEDIATE`；`seq` 在写事务内单调分配 |
+| 重启后仍接受合法旧会话上报 | 全部状态在 SQLite；`playback_clock` 持久化序号 |
+| 数亿采样不逐采样处理 | 映射与判定都只在区间端点运算（扫描线维护每段最大序号） |
+
+### 5.2 接口
+
+* `POST /api/programs`
+  ```json
+  {"request_id": "prog-1", "publication_id": 1, "name": "节目 A"}
+  ```
+* `GET /api/programs`、`GET /api/programs/{program_id}` —— 版号与切版链
+* `POST /api/programs/{program_id}/revisions` —— 切版
+  ```json
+  {"request_id": "sw-1", "seen_revision": 1, "target_publication_id": 2,
+   "groups": [{"source_start": 0, "source_end": 50,
+               "target_start": 0, "target_end": 50},
+              {"source_start": 50, "source_end": 100,
+               "target_start": 70, "target_end": 120}]}
+  ```
+  每组两段区间等长、组内逐位对应；同一版内各组不重叠；组顺序可调换。
+* `POST /api/programs/{program_id}/sessions`
+  ```json
+  {"listener_id": "L1"}
+  ```
+  返回绑定当前节目版号的 `session_id`。
+* `GET /api/programs/{program_id}/sessions/{session_id}`
+* `POST /api/programs/{program_id}/sessions/{session_id}/reports`
+  ```json
+  {"report_no": "r1", "ranges": [[0, 40], [60, 100]]}
+  ```
+  按会话所见版本解释；同号同内容重送 `duplicated: true`，换内容 `409`。
+* `POST /api/programs/{program_id}/relisten`
+  ```json
+  {"request_id": "mark-1", "listener_id": "L1",
+   "seen_revision": 2, "ranges": [[10, 30]]}
+  ```
+* `GET /api/programs/{program_id}/listeners/{listener_id}` —— 当前版、已听区间、
+  `earliest_unlistened`、`completed`、`pending_relisten`、会话与标记明细。
+
+### 5.3 代码结构（新增部分）
+
+```
+app/
+  playback.py        # 纯领域运算：对应关系校验、逐级映射、已听/待重听扫描线判定
+  playback_store.py  # SQLite 持久化：节目/版号/切版链、会话、上报、标记、幂等
+tests/test_playback.py、tests/test_playback_domain.py
+```
+
+## 6. 运行与测试
 
 ```bash
 pip install -r requirements.txt
@@ -169,7 +247,7 @@ uvicorn app.main:app --reload
 pytest -q
 ```
 
-测试共 49 个。原有 22 个覆盖合稿/复核/发布：插入/删除语义、同缝受理顺序、
+测试共 78 个。原有 22 个覆盖合稿/复核/发布：插入/删除语义、同缝受理顺序、
 邻居删除后缝存活、幂等重送与换内容拒绝、旧版请求不误删新内容、复核失效与
 自动恢复、重插同音源失效、发布门控、快照不可变、并发合稿/发布、
 3 亿采样不展开以及重启持久化。
@@ -180,7 +258,13 @@ pytest -q
 超付抵扣、幂等重送与换内容冲突、并发开单不超支、并发更正/开单的合法先后、
 重启后状态与幂等、3 亿采样区间分账。
 
-## 6. 代码结构
+`tests/test_playback.py` 的 22 个与 `tests/test_playback_domain.py` 的 7 个覆盖
+跨版本续播：建节目/切版与版号、所见版号过期拒绝、对应组等长与不重叠/越界
+校验、组顺序可调换、只继承有对应内容、离线补报按会话所见版本解释、多跳映射、
+跨会话并集、上报幂等与换内容冲突、待重听立即清除与早先会话不可撤销、跨版传播、
+重听只影响指定听众、并发与重启后旧会话补报、3 亿采样不展开。
+
+## 7. 代码结构
 
 ```
 app/
@@ -190,6 +274,8 @@ app/
   store.py       # SQLite 持久化、幂等受理、串行化发布事务
   settlement.py  # 收益结算领域运算：权属批次、精确分账与余分
   settlement_store.py  # 收益结算持久化：权属修订、到账、打款单、回执、幂等
+  playback.py    # 跨版本续播领域运算：对应关系、逐级映射、已听/待重听判定
+  playback_store.py    # 跨版本续播持久化：节目版号、会话、上报、标记、幂等
   main.py        # FastAPI 路由与视图组装
-tests/           # pytest 接口级测试
+tests/           # pytest 接口级与领域级测试
 ```

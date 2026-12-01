@@ -15,6 +15,13 @@ from pydantic import BaseModel, Field
 from . import reviews as reviews_mod
 from .engine import Engine
 from .intervals import covers_full_range
+from .playback import Correspondence
+from .playback_store import (
+    PlaybackConflict,
+    PlaybackNotFound,
+    PlaybackStore,
+    StaleProgramRevision,
+)
 from .settlement import OwnershipSpan, Share, UNCLAIMED_ID
 from .settlement_store import (
     InsufficientFunds,
@@ -92,6 +99,50 @@ class ReceiptRequest(BaseModel):
     payout_no: str = Field(min_length=1)
     receipt_no: str = Field(min_length=1, description="银行回执编号")
     result: str = Field(min_length=1, description="success 或 failed")
+
+
+# ------------------------- 跨版本续播请求模型 ------------------------- #
+class CorrespondenceModel(BaseModel):
+    source_start: int = Field(ge=0, description="旧版区间起点（含）")
+    source_end: int = Field(gt=0, description="旧版区间终点（不含）")
+    target_start: int = Field(ge=0, description="新版区间起点（含）")
+    target_end: int = Field(gt=0, description="新版区间终点（不含）")
+
+
+class CreateProgramRequest(BaseModel):
+    request_id: str = Field(min_length=1, description="建节目请求唯一编号")
+    publication_id: int = Field(ge=1, description="用作首版的正式发布编号")
+    name: Optional[str] = Field(default=None, description="节目名称")
+
+
+class SwitchRevisionRequest(BaseModel):
+    request_id: str = Field(min_length=1, description="切版请求唯一编号")
+    seen_revision: int = Field(ge=1, description="切版请求所见的节目版号")
+    target_publication_id: int = Field(ge=1, description="目标正式发布编号")
+    groups: List[CorrespondenceModel] = Field(
+        min_length=1,
+        description="片段对应关系：每组两版各一个等长半开区间，组间不得重叠",
+    )
+
+
+class OpenSessionRequest(BaseModel):
+    listener_id: str = Field(min_length=1, description="听众编号")
+
+
+class ReportRangesRequest(BaseModel):
+    report_no: str = Field(min_length=1, description="设备本地上报编号")
+    ranges: List[List[int]] = Field(
+        min_length=1, description="实际听完的半开播放区间列表 [[start, end), ...]"
+    )
+
+
+class RelistenRequest(BaseModel):
+    request_id: str = Field(min_length=1, description="标记待重听请求唯一编号")
+    listener_id: str = Field(min_length=1, description="听众编号")
+    seen_revision: int = Field(ge=1, description="操作所见的节目版号")
+    ranges: List[List[int]] = Field(
+        min_length=1, description="要标为待重听的半开播放区间列表"
+    )
 
 
 # ---------------------------------------------------------------------- #
@@ -175,6 +226,8 @@ def create_app(store: Store) -> FastAPI:
     app.state.store = store
     settlement = SettlementStore(store)
     app.state.settlement = settlement
+    playback = PlaybackStore(store)
+    app.state.playback = playback
 
     @app.exception_handler(EditConflict)
     async def conflict_handler(_req, exc: EditConflict):
@@ -202,6 +255,18 @@ def create_app(store: Store) -> FastAPI:
             status_code=409,
             content={"error": str(exc), **exc.details},
         )
+
+    @app.exception_handler(StaleProgramRevision)
+    async def stale_revision_handler(_req, exc: StaleProgramRevision):
+        return JSONResponse(status_code=409, content={"error": str(exc)})
+
+    @app.exception_handler(PlaybackConflict)
+    async def playback_conflict_handler(_req, exc: PlaybackConflict):
+        return JSONResponse(status_code=409, content={"error": str(exc)})
+
+    @app.exception_handler(PlaybackNotFound)
+    async def playback_not_found_handler(_req, exc: PlaybackNotFound):
+        return JSONResponse(status_code=404, content={"error": str(exc)})
 
     # ----------------------------- 合稿 ----------------------------- #
     @app.post("/api/edits/insert")
@@ -338,6 +403,71 @@ def create_app(store: Store) -> FastAPI:
         if pub is None:
             raise HTTPException(status_code=404, detail="发布记录不存在")
         return pub
+
+    # ----------------------------- 跨版本续播 ----------------------------- #
+    @app.post("/api/programs")
+    def create_program(req: CreateProgramRequest):
+        """运营用已有正式发布创建节目，指定首版（节目版号从 v1 起）。"""
+        return playback.create_program(
+            req.request_id, req.publication_id, req.name
+        )
+
+    @app.get("/api/programs")
+    def list_programs():
+        return playback.list_programs()
+
+    @app.get("/api/programs/{program_id}")
+    def get_program(program_id: int):
+        return playback.program_detail(program_id)
+
+    @app.post("/api/programs/{program_id}/revisions")
+    def switch_program_revision(program_id: int, req: SwitchRevisionRequest):
+        """切到另一个正式发布；每次切版生成新的节目版号。
+
+        请求给出所见版号、目标发布编号与片段对应关系；所见版过期时拒绝。
+        """
+        groups = [
+            Correspondence(
+                g.source_start, g.source_end, g.target_start, g.target_end
+            )
+            for g in req.groups
+        ]
+        return playback.switch_revision(
+            program_id, req.request_id, req.seen_revision,
+            req.target_publication_id, groups,
+        )
+
+    @app.post("/api/programs/{program_id}/sessions")
+    def open_listening_session(program_id: int, req: OpenSessionRequest):
+        """开听时拿到一张绑定节目当前版的收听会话。"""
+        return playback.open_session(program_id, req.listener_id)
+
+    @app.get("/api/programs/{program_id}/sessions/{session_id}")
+    def get_listening_session(program_id: int, session_id: str):
+        return playback.get_session(program_id, session_id)
+
+    @app.post("/api/programs/{program_id}/sessions/{session_id}/reports")
+    def report_listened(program_id: int, session_id: str, req: ReportRangesRequest):
+        """设备联网后用原会话与上报编号补报实际听完的播放区间。
+
+        上报按会话所见版本解释，沿历次切版映射后并入当前版。
+        """
+        return playback.submit_report(
+            program_id, session_id, req.report_no, req.ranges
+        )
+
+    @app.post("/api/programs/{program_id}/relisten")
+    def mark_relisten(program_id: int, req: RelistenRequest):
+        """在当前版把一段标为待重听（须带所见的节目版号）。"""
+        return playback.mark_relisten(
+            program_id, req.request_id, req.listener_id,
+            req.seen_revision, req.ranges,
+        )
+
+    @app.get("/api/programs/{program_id}/listeners/{listener_id}")
+    def listener_progress(program_id: int, listener_id: str):
+        """返回当前版、已听区间、最早未听位置、完成标志与待重听区间。"""
+        return playback.listener_state(program_id, listener_id)
 
     # ----------------------------- 收益结算 ----------------------------- #
     @app.post("/api/ownership")
