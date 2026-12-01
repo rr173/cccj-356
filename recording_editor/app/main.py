@@ -6,13 +6,20 @@
 from __future__ import annotations
 
 import os
+from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from . import reviews as reviews_mod
+from .distribution_store import (
+    DistributionConflict,
+    DistributionNotFound,
+    DistributionStore,
+)
 from .engine import Engine
 from .intervals import covers_full_range
 from .playback import Correspondence
@@ -145,6 +152,37 @@ class RelistenRequest(BaseModel):
     )
 
 
+# ------------------------- 渠道目录同步请求模型 ------------------------- #
+class CreateChannelRequest(BaseModel):
+    channel_id: str = Field(min_length=1, description="渠道编号")
+    base_url: str = Field(min_length=1, description="预先配置的合作方地址")
+
+
+class GrantLicenseRequest(BaseModel):
+    request_id: str = Field(min_length=1, description="许可登记请求唯一编号")
+    program_id: int = Field(ge=1, description="节目编号")
+    publication_id: int = Field(ge=1, description="许可指向的正式发布编号")
+    effective_start: datetime = Field(description="UTC 生效开始（含）")
+    effective_end: datetime = Field(description="UTC 生效结束（不含）")
+
+    @field_validator("effective_start", "effective_end")
+    @classmethod
+    def _must_be_timezone_aware(cls, value: datetime) -> datetime:
+        if value.tzinfo is None:
+            raise ValueError("时间必须带时区（UTC），不接受无时区时间")
+        return value
+
+
+class RevokeLicenseRequest(BaseModel):
+    request_id: str = Field(min_length=1, description="撤销请求唯一编号")
+
+
+class SyncChannelRequest(BaseModel):
+    wait: bool = Field(
+        default=True, description="是否立即同步一次；false 只重算目标目录"
+    )
+
+
 # ---------------------------------------------------------------------- #
 # 视图组装
 # ---------------------------------------------------------------------- #
@@ -217,17 +255,35 @@ def evaluate_coverage(engine: Engine, store: Store):
 # ---------------------------------------------------------------------- #
 # 应用工厂
 # ---------------------------------------------------------------------- #
-def create_app(store: Store) -> FastAPI:
+def create_app(store: Store, start_worker: bool = False,
+               http_timeout: float = 5.0) -> FastAPI:
+    distribution_holder: Dict[str, DistributionStore] = {}
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        # 关闭时停止后台跟进线程，避免测试/多实例下线程泄漏
+        yield
+        distribution_holder["distribution"].stop_worker()
+
     app = FastAPI(
         title="录音合稿与复核发布服务",
         version="1.0.0",
         description="只处理音源编号与采样区间，不接收音频文件；区间运算不逐采样展开。",
+        lifespan=lifespan,
     )
     app.state.store = store
     settlement = SettlementStore(store)
     app.state.settlement = settlement
     playback = PlaybackStore(store)
     app.state.playback = playback
+    distribution = DistributionStore(store, http_timeout=http_timeout)
+    app.state.distribution = distribution
+    distribution_holder["distribution"] = distribution
+
+    if start_worker or os.environ.get("DISTRIBUTION_WORKER") == "1":
+        distribution.start_worker(
+            interval_seconds=float(os.environ.get("DISTRIBUTION_INTERVAL", "1"))
+        )
 
     @app.exception_handler(EditConflict)
     async def conflict_handler(_req, exc: EditConflict):
@@ -266,6 +322,14 @@ def create_app(store: Store) -> FastAPI:
 
     @app.exception_handler(PlaybackNotFound)
     async def playback_not_found_handler(_req, exc: PlaybackNotFound):
+        return JSONResponse(status_code=404, content={"error": str(exc)})
+
+    @app.exception_handler(DistributionConflict)
+    async def distribution_conflict_handler(_req, exc: DistributionConflict):
+        return JSONResponse(status_code=409, content={"error": str(exc)})
+
+    @app.exception_handler(DistributionNotFound)
+    async def distribution_not_found_handler(_req, exc: DistributionNotFound):
         return JSONResponse(status_code=404, content={"error": str(exc)})
 
     # ----------------------------- 合稿 ----------------------------- #
@@ -408,9 +472,12 @@ def create_app(store: Store) -> FastAPI:
     @app.post("/api/programs")
     def create_program(req: CreateProgramRequest):
         """运营用已有正式发布创建节目，指定首版（节目版号从 v1 起）。"""
-        return playback.create_program(
+        result = playback.create_program(
             req.request_id, req.publication_id, req.name
         )
+        # 新节目可能立即匹配既有许可，重算各渠道目标目录（不做网络推送）。
+        distribution.refresh_all()
+        return result
 
     @app.get("/api/programs")
     def list_programs():
@@ -432,10 +499,13 @@ def create_app(store: Store) -> FastAPI:
             )
             for g in req.groups
         ]
-        return playback.switch_revision(
+        result = playback.switch_revision(
             program_id, req.request_id, req.seen_revision,
             req.target_publication_id, groups,
         )
+        # 切版改变“当前版所用发布”，所有渠道目标目录按新状态重算。
+        distribution.refresh_all()
+        return result
 
     @app.post("/api/programs/{program_id}/sessions")
     def open_listening_session(program_id: int, req: OpenSessionRequest):
@@ -540,6 +610,81 @@ def create_app(store: Store) -> FastAPI:
     @app.get("/api/balances")
     def balances():
         return settlement.balances()
+
+    # ----------------------------- 渠道目录同步 ----------------------------- #
+    @app.post("/api/channels")
+    def create_channel(req: CreateChannelRequest):
+        """登记渠道与其预先配置的合作方地址；新渠道从编号 0 空目录开始。"""
+        return distribution.create_channel(req.channel_id, req.base_url)
+
+    @app.get("/api/channels")
+    def list_channels():
+        return distribution.list_channels()
+
+    @app.get("/api/channels/status")
+    def all_channel_statuses():
+        """各渠道：当前应展示编号/条目、最近核实编号/条目、是否一致。"""
+        return distribution.all_statuses()
+
+    @app.get("/api/channels/{channel_id}/status")
+    def channel_status(channel_id: str):
+        return distribution.channel_status(channel_id)
+
+    @app.post("/api/channels/{channel_id}/sync")
+    def sync_channel(channel_id: str, req: Optional[SyncChannelRequest] = None):
+        """立即跟进一轮：先 GET 核实合作方实际目录，再按需推送目标目录。"""
+        wait = req.wait if req is not None else True
+        status = distribution.refresh_channel(channel_id)
+        if wait:
+            status = distribution.sync_once(channel_id)
+        return status
+
+    @app.post("/api/channels/sync-all")
+    def sync_all_channels():
+        """并行跟进所有渠道；单个渠道失联不阻塞其他渠道。"""
+        distribution.refresh_all()
+        return distribution.sync_all()
+
+    @app.post("/api/channels/{channel_id}/licenses")
+    def grant_license(channel_id: str, req: GrantLicenseRequest):
+        """登记一条发行许可（指定正式发布与 UTC 半开生效区间）。"""
+        return distribution.grant_license(
+            req.request_id,
+            channel_id,
+            req.program_id,
+            req.publication_id,
+            req.effective_start,
+            req.effective_end,
+        )
+
+    @app.post("/api/channels/{channel_id}/licenses/{license_id}/revoke")
+    def revoke_license(channel_id: str, license_id: int,
+                       req: RevokeLicenseRequest):
+        """撤销一条许可：只取消该条许可的作用，其他许可不受影响。"""
+        return distribution.revoke_license(
+            req.request_id, channel_id, license_id
+        )
+
+    @app.get("/api/channels/{channel_id}/licenses")
+    def list_channel_licenses(channel_id: str,
+                              include_revoked: bool = True,
+                              program_id: Optional[int] = None):
+        return distribution.list_licenses(
+            channel_id=channel_id,
+            program_id=program_id,
+            include_revoked=include_revoked,
+        )
+
+    @app.get("/api/channels/{channel_id}/licenses/{license_id}")
+    def get_license(channel_id: str, license_id: int):
+        return distribution.get_license(channel_id, license_id)
+
+    @app.get("/api/licenses")
+    def list_all_licenses(include_revoked: bool = True,
+                          program_id: Optional[int] = None):
+        return distribution.list_licenses(
+            program_id=program_id, include_revoked=include_revoked
+        )
 
     return app
 
